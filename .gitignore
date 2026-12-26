@@ -8,4 +8,5 @@ __pycache__/
 tkmaxx_deals.xlsx
 tkmaxx_best_deals.xlsx
 smoke_test.csv
+favourite_brands.txt
 *.log

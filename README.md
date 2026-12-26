@@ -32,6 +32,29 @@ Useful options:
 - `--export-mode best-by-brand` exports only the highest-discounted product for each brand.
 - `--rows-per-page`, `--max-pages`, `--max-products-per-query`, and `--request-delay` tune API pagination.
 
+## Filters
+
+Find men's items in your size, from brands you like, without loud prints:
+
+```powershell
+python tkmaxx_deals.py --section men --size M --size 9 --size W32 --exclude "logo,graphic,print" --favourites favourite_brands.txt
+```
+
+- `--section men|women|kids|home` keeps one section. Without `--query`, it also picks suitable searches. Items that TK Maxx files only under gifts or Christmas are not included.
+- `--size` keeps items in stock in that size. Repeat it for tops, shoes and trousers. One-size items are always kept.
+- `--brand` keeps only that brand. It can be repeated.
+- `--max-price` and `--min-discount` set price and percentage limits.
+- `--exclude` drops items whose name has a word starting with any of the listed words.
+- `--favourites` lists your favourite brands first. It takes a text file with one brand per line:
+
+```text
+# Lines starting with # are ignored
+Barbour
+Gant
+```
+
+Filters apply to the products the searches found, so raise `--max-pages` if you get too few results.
+
 ## Export Modes
 
 The default export now writes every unique product found:
@@ -96,7 +119,9 @@ The number of rows in the exported spreadsheet also depends on `--export-mode`. 
 
 The previous Selenium approach can hit TK Maxx's "Something went wrong" fallback page. This version avoids that broken browser route and reads product data from Bloomreach, the search index used by the TK Maxx frontend.
 
-Discounts are measured against the RRP. Clearance items often have no RRP, so for those `original_price` is the previous "was" price instead.
+Discounts are measured against the RRP. Clearance items often have no RRP, so for those `original_price` is the previous "was" price instead. The `price_basis` column says which one was used: `rrp` or `was`.
+
+The `sizes` column lists the sizes in stock.
 
 Temporary API errors are retried up to three times. If a search still fails, the products found so far are exported, the failed searches are logged, and the script exits with code 1.
 
