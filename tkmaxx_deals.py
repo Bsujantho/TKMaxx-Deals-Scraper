@@ -482,9 +482,8 @@ def _clean_taxonomy_label(value: Any) -> str | None:
     text = _safe_str(value)
     if not text:
         return None
-    if ":" in text:
-        return text.split(":", 1)[1].strip()
-    return text
+    _, separator, label = text.partition(":")
+    return label.strip() if separator else text
 
 
 def _safe_float(value: Any) -> float | None:
