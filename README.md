@@ -10,6 +10,8 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+Requires Python 3.10 or newer.
+
 ## Run
 
 ```powershell
@@ -68,6 +70,8 @@ That reads up to 2,000 products per query. To keep paging until the API has no m
 python tkmaxx_deals.py --max-pages 0
 ```
 
+The API refuses to page past about 10,000 results, which very large searches such as `women` exceed. When that happens, the scraper logs a warning and keeps what it has. Use narrower queries to reach the rest.
+
 You can also use `--max-products-per-query` when you want a smaller fixed cap for testing:
 
 ```powershell
@@ -91,5 +95,9 @@ The number of rows in the exported spreadsheet also depends on `--export-mode`. 
 ## Notes
 
 The previous Selenium approach can hit TK Maxx's "Something went wrong" fallback page. This version avoids that broken browser route and reads product data from Bloomreach, the search index used by the TK Maxx frontend.
+
+Discounts are measured against the RRP. Clearance items often have no RRP, so for those `original_price` is the previous "was" price instead.
+
+Temporary API errors are retried up to three times. If a search still fails, the products found so far are exported, the failed searches are logged, and the script exits with code 1.
 
 Review TK Maxx's terms before running large or frequent scrapes.

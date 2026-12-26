@@ -1,0 +1,8 @@
+[MAIN]
+# Test names describe themselves.
+no-docstring-rgx=^(_|test_|setUp$)
+
+[DESIGN]
+max-args=8
+max-attributes=15
+max-locals=20

@@ -1,3 +1,5 @@
+"""Search TK Maxx UK's product index and export deal data to CSV or Excel."""
+
 from __future__ import annotations
 
 import argparse
@@ -11,6 +13,8 @@ from typing import Any, Iterable
 from urllib.parse import urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 LOGGER = logging.getLogger("tkmaxx_deals")
@@ -63,6 +67,8 @@ BLOOMREACH_FIELDS = ",".join(
 
 @dataclass(slots=True)
 class Product:
+    """One product row in the export."""
+
     brand: str
     name: str
     sale_price: float | None
@@ -114,8 +120,12 @@ def scrape_query(
     max_pages: int,
     request_delay: float,
     max_products: int | None = None,
-) -> list[Product]:
-    """Search TK Maxx's Bloomreach index for one query and return products."""
+) -> tuple[list[Product], bool]:
+    """Search TK Maxx's Bloomreach index for one query.
+
+    Returns the products found and whether the search finished without errors.
+    If a page fails, the products from earlier pages are still returned.
+    """
     products: list[Product] = []
     seen_ids: set[str] = set()
     page = 0
@@ -123,12 +133,32 @@ def scrape_query(
 
     while max_pages <= 0 or page < max_pages:
         start = page * rows_per_page
-        data = fetch_bloomreach_page(
-            session,
-            query,
-            start=start,
-            rows=rows_per_page,
-        )
+        try:
+            data = fetch_bloomreach_page(
+                session,
+                query,
+                start=start,
+                rows=rows_per_page,
+            )
+        except (requests.RequestException, RuntimeError) as exc:
+            if page > 0 and _is_bad_request(exc):
+                # The API rejects offsets past its paging limit with a 400.
+                LOGGER.warning(
+                    "The API refused results past %s for %r (%s reported); "
+                    "use narrower queries to reach the rest",
+                    start,
+                    query,
+                    total_found,
+                )
+                return products, True
+            LOGGER.error(
+                "Request failed for %r at result %s, keeping %s products: %s",
+                query,
+                start,
+                len(products),
+                exc,
+            )
+            return products, False
         response = data.get("response", {})
         docs = response.get("docs") or []
         total_found = _safe_int(response.get("numFound"), default=total_found)
@@ -143,7 +173,7 @@ def scrape_query(
             seen_ids.add(product.product_id)
             products.append(product)
             if max_products is not None and len(products) >= max_products:
-                return products
+                return products, True
 
         page += 1
         if total_found is not None and page * rows_per_page >= total_found:
@@ -151,7 +181,7 @@ def scrape_query(
         if request_delay > 0:
             time.sleep(request_delay)
 
-    return products
+    return products, True
 
 
 def fetch_bloomreach_page(
@@ -161,6 +191,7 @@ def fetch_bloomreach_page(
     start: int,
     rows: int,
 ) -> dict[str, Any]:
+    """Fetch one page of raw search results from the Bloomreach API."""
     params = {
         "account_id": BLOOMREACH_ACCOUNT_ID,
         "catalog_views": BLOOMREACH_CATALOG_VIEWS,
@@ -182,6 +213,7 @@ def fetch_bloomreach_page(
 
 
 def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Product | None:
+    """Convert a Bloomreach document to a Product, or None if it is unusable."""
     product_id = str(doc.get("pid") or doc.get("code") or "").strip()
     name = str(doc.get("title") or "").strip()
     brand = str(doc.get("brand") or "").strip()
@@ -192,8 +224,15 @@ def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Pr
 
     sale_price = _safe_float(doc.get("price"))
     original_price = _safe_float(doc.get("rrp"))
-    discount = _safe_float(doc.get("percent_saving"))
-    if discount is None:
+    if original_price is not None and original_price > 0:
+        discount = _safe_float(doc.get("percent_saving"))
+        if discount is None:
+            discount = compute_discount(sale_price, original_price)
+    else:
+        # Clearance items have an RRP and saving of 0 and a separate "was" price.
+        original_price = _safe_float(doc.get("was_price"))
+        if original_price is not None and original_price <= (sale_price or 0.0):
+            original_price = None
         discount = compute_discount(sale_price, original_price)
 
     relative_url = str(doc.get("url") or "").strip()
@@ -216,15 +255,16 @@ def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Pr
     )
 
 
-def scrape_queries(
-    queries: Iterable[str],
-    *,
-    rows_per_page: int,
-    max_pages: int,
-    request_delay: float,
-    max_products_per_query: int | None,
-) -> list[Product]:
+def create_session() -> requests.Session:
+    """Create a session that retries rate limits and temporary failures."""
     session = requests.Session()
+    retry = Retry(
+        total=3,
+        backoff_factor=1,
+        status_forcelist=(429, 500, 502, 503, 504),
+        raise_on_status=False,
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
     session.headers.update(
         {
             "User-Agent": (
@@ -234,7 +274,20 @@ def scrape_queries(
             "Accept": "application/json",
         }
     )
+    return session
 
+
+def scrape_queries(
+    queries: Iterable[str],
+    *,
+    rows_per_page: int,
+    max_pages: int,
+    request_delay: float,
+    max_products_per_query: int | None,
+) -> tuple[list[Product], list[str]]:
+    """Run every query and return unique products plus the queries that failed."""
+    session = create_session()
+    failed_queries: list[str] = []
     all_products: list[Product] = []
     seen_ids: set[str] = set()
     for query in queries:
@@ -242,7 +295,7 @@ def scrape_queries(
         if not query:
             continue
         LOGGER.info("Searching %r", query)
-        products = scrape_query(
+        products, completed = scrape_query(
             session,
             query,
             rows_per_page=rows_per_page,
@@ -250,16 +303,19 @@ def scrape_queries(
             request_delay=request_delay,
             max_products=max_products_per_query,
         )
+        if not completed:
+            failed_queries.append(query)
         LOGGER.info("Found %s products for %r", len(products), query)
         for product in products:
             if product.product_id in seen_ids:
                 continue
             seen_ids.add(product.product_id)
             all_products.append(product)
-    return all_products
+    return all_products, failed_queries
 
 
 def write_products(products: list[Product], output_path: Path) -> None:
+    """Write products to a CSV or Excel file, depending on the file extension."""
     rows = [asdict(product) for product in products]
     columns = [field.name for field in fields(Product)]
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,7 +328,7 @@ def write_products(products: list[Product], output_path: Path) -> None:
         return
 
     try:
-        import pandas as pd
+        import pandas as pd  # pylint: disable=import-outside-toplevel
     except ImportError as exc:
         raise SystemExit(
             "pandas and openpyxl are required for Excel output. Install dependencies "
@@ -281,12 +337,14 @@ def write_products(products: list[Product], output_path: Path) -> None:
 
     df = pd.DataFrame(rows, columns=columns)
     if not df.empty:
-        df.sort_values(by="discount_pct", ascending=False, inplace=True, na_position="last")
-        df.reset_index(drop=True, inplace=True)
+        df = df.sort_values(
+            by="discount_pct", ascending=False, na_position="last", ignore_index=True
+        )
     df.to_excel(output_path, index=False)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         description=(
             "Search TK Maxx UK's product index and export product deal data."
@@ -352,6 +410,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the scraper. Returns 1 if any query failed, otherwise 0."""
     args = parse_args(argv)
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -364,13 +423,17 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--max-pages must be 0 or greater")
 
     queries = args.queries or _queries_from_legacy_categories(args.categories) or DEFAULT_QUERIES
-    products = scrape_queries(
+    products, failed_queries = scrape_queries(
         queries,
         rows_per_page=args.rows_per_page,
         max_pages=args.max_pages,
         request_delay=args.request_delay,
         max_products_per_query=args.max_products_per_query,
     )
+    if failed_queries and not products:
+        LOGGER.error("No products found and some queries failed; no file was written")
+        return 1
+
     export_products = select_products_for_export(products, args.export_mode)
     output_path = Path(args.output)
     write_products(export_products, output_path)
@@ -383,6 +446,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         LOGGER.info("Wrote all %s unique products to %s", len(export_products), output_path)
+    if failed_queries:
+        LOGGER.error("Export is incomplete. Failed queries: %s", ", ".join(failed_queries))
+        return 1
     return 0
 
 
@@ -407,13 +473,17 @@ def _queries_from_legacy_categories(categories: list[str] | None) -> list[str]:
     return queries
 
 
+def _is_bad_request(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    return response is not None and response.status_code == 400
+
+
 def _clean_taxonomy_label(value: Any) -> str | None:
     text = _safe_str(value)
     if not text:
         return None
-    if ":" in text:
-        return text.split(":", 1)[1].strip()
-    return text
+    _, separator, label = text.partition(":")
+    return label.strip() if separator else text
 
 
 def _safe_float(value: Any) -> float | None:

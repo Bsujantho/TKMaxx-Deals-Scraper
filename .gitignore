@@ -5,6 +5,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+tkmaxx_deals.xlsx
 tkmaxx_best_deals.xlsx
 smoke_test.csv
 *.log
