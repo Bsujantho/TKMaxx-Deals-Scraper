@@ -1,15 +1,40 @@
+"""Unit tests for the TK Maxx deals scraper. No network access is needed."""
+
+import tempfile
 import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import requests
 
 from tkmaxx_deals import (
     Product,
     compute_discount,
+    create_session,
     find_best_deals_by_brand,
+    main,
     product_from_bloomreach_doc,
     select_products_for_export,
+    write_products,
 )
 
 
+def make_doc(pid: str, **overrides: Any) -> dict[str, Any]:
+    """Build a minimal Bloomreach document."""
+    return {"pid": pid, "title": f"Item {pid}", "brand": "B", "price": 5.0, "rrp": 10.0} | overrides
+
+
+def http_error(status: int) -> requests.HTTPError:
+    """Build the error that raise_for_status raises for a status code."""
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(f"{status} error", response=response)
+
+
 class PriceParsingTests(unittest.TestCase):
+    """Prices and discounts read from API documents."""
+
     def test_compute_discount(self) -> None:
         self.assertEqual(compute_discount(39.99, 100.0), 60.01)
         self.assertIsNone(compute_discount(None, 100.0))
@@ -49,7 +74,99 @@ class PriceParsingTests(unittest.TestCase):
         )
 
 
+    def test_clearance_item_uses_was_price(self) -> None:
+        product = product_from_bloomreach_doc(
+            make_doc("1", price=14.0, rrp=0.0, was_price=24.99, percent_saving=0.0),
+            source_query="clearance",
+        )
+
+        assert product is not None
+        self.assertEqual(product.original_price, 24.99)
+        self.assertEqual(product.discount_pct, 43.98)
+
+    def test_rrp_is_preferred_over_was_price(self) -> None:
+        product = product_from_bloomreach_doc(
+            make_doc("1", price=20.0, rrp=100.0, was_price=40.0, percent_saving=80.0),
+            source_query="q",
+        )
+
+        assert product is not None
+        self.assertEqual(product.original_price, 100.0)
+        self.assertEqual(product.discount_pct, 80.0)
+
+    def test_no_usable_original_price(self) -> None:
+        for was_price in (None, 0.0, 14.0):
+            with self.subTest(was_price=was_price):
+                product = product_from_bloomreach_doc(
+                    make_doc("1", price=14.0, rrp=0.0, was_price=was_price, percent_saving=0.0),
+                    source_query="q",
+                )
+
+                assert product is not None
+                self.assertIsNone(product.original_price)
+                self.assertIsNone(product.discount_pct)
+
+
+class FailureHandlingTests(unittest.TestCase):
+    """Errors must not discard products that were already found."""
+
+    def run_main(self, pages: list[Any], *queries: str) -> tuple[int, str | None]:
+        """Run main with fake API pages and return its exit code and CSV output."""
+        args = ["--rows-per-page", "1", "--max-pages", "0", "--request-delay", "0"]
+        for query in queries:
+            args += ["--query", query]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out.csv"
+            with mock.patch("tkmaxx_deals.fetch_bloomreach_page", side_effect=pages):
+                code = main([*args, "--output", str(output)])
+            return code, output.read_text(encoding="utf-8") if output.exists() else None
+
+    @staticmethod
+    def page(pid: str, total: int) -> dict[str, Any]:
+        """Build a one-product API page."""
+        return {"response": {"numFound": total, "docs": [make_doc(pid)]}}
+
+    def test_failed_query_keeps_other_results(self) -> None:
+        code, text = self.run_main(
+            [self.page("1", 1), http_error(503), self.page("3", 1)], "a", "b", "c"
+        )
+
+        self.assertEqual(code, 1)
+        assert text is not None
+        self.assertIn("Item 1", text)
+        self.assertIn("Item 3", text)
+
+    def test_failed_page_keeps_earlier_pages(self) -> None:
+        code, text = self.run_main([self.page("1", 5), requests.ConnectionError("down")], "a")
+
+        self.assertEqual(code, 1)
+        assert text is not None
+        self.assertIn("Item 1", text)
+
+    def test_paging_limit_is_not_a_failure(self) -> None:
+        code, text = self.run_main([self.page("1", 5), http_error(400)], "a")
+
+        self.assertEqual(code, 0)
+        assert text is not None
+        self.assertIn("Item 1", text)
+
+    def test_bad_request_on_first_page_is_a_failure(self) -> None:
+        code, text = self.run_main([http_error(400)], "a")
+
+        self.assertEqual(code, 1)
+        self.assertIsNone(text)
+
+    def test_session_retries_temporary_errors(self) -> None:
+        retries = create_session().get_adapter("https://core.dxpapi.com/").max_retries
+
+        self.assertEqual(retries.total, 3)
+        self.assertIn(503, retries.status_forcelist)
+        self.assertNotIn(400, retries.status_forcelist)
+
+
 class DealSelectionTests(unittest.TestCase):
+    """Sorting, filtering and writing the export."""
+
     def setUp(self) -> None:
         self.products = [
             Product("Brand A", "Small discount", 90.0, 100.0, 10.0, "https://example/a", "1", "q"),
@@ -75,6 +192,12 @@ class DealSelectionTests(unittest.TestCase):
         result = select_products_for_export(self.products, "best-by-brand")
 
         self.assertEqual([item.brand for item in result], ["Brand A", "Brand C"])
+
+    def test_excel_export(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out.xlsx"
+            write_products(self.products, output)
+            self.assertGreater(output.stat().st_size, 0)
 
 
 if __name__ == "__main__":
