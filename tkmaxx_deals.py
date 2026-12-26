@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
+import re
 import sys
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urljoin
@@ -36,6 +37,26 @@ DEFAULT_QUERIES = [
     "designer",
 ]
 
+# First part of the product URL path for each --section choice.
+SECTION_PATHS = {
+    "men": {"men", "mens-gold-label", "mens-mod-box", "made-for-all"},
+    "women": {"women", "womens-gold-label", "womens-mod-box", "made-for-all"},
+    "kids": {"kids+toys", "kids-goldlabel"},
+    "home": {"home"},
+}
+
+# Searches used when --section is given without --query.
+SECTION_QUERIES = {
+    "men": ["mens jackets", "mens knitwear", "mens shirts", "mens trousers", "mens shoes",
+            "mens bags"],
+    "women": ["womens jackets", "womens knitwear", "womens tops", "womens dresses",
+              "womens shoes", "handbags"],
+    "kids": ["kids clothes", "kids shoes", "toys"],
+    "home": ["home", "bedding", "kitchen"],
+}
+
+ONE_SIZE = "ONE SIZE"
+
 BLOOMREACH_FIELDS = ",".join(
     [
         "pid",
@@ -53,7 +74,7 @@ BLOOMREACH_FIELDS = ",".join(
         "was_price",
         "fmt_was_price",
         "stock",
-        "stock_status",
+        "sizes",
         "is_low_stock",
         "thumb_image",
         "environment",
@@ -78,10 +99,53 @@ class Product:
     product_id: str
     source_query: str
     stock: float | None = None
-    stock_status: str | None = None
+    sizes: str | None = None
+    price_basis: str | None = None
     department: str | None = None
     product_class: str | None = None
     image_url: str | None = None
+
+
+@dataclass(slots=True)
+class DealFilters:
+    """Limits on which products are exported. Empty values mean no limit."""
+
+    section: str | None = None
+    brands: list[str] = field(default_factory=list)
+    sizes: list[str] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
+    max_price: float | None = None
+    min_discount: float | None = None
+
+    def matches(self, product: Product) -> bool:
+        """Return whether a product passes every filter."""
+        if self.section and _url_section(product.url) not in SECTION_PATHS[self.section]:
+            return False
+        if self.brands and _brand_key(product.brand) not in map(_brand_key, self.brands):
+            return False
+        if self.sizes and not _has_size(product.sizes, self.sizes):
+            return False
+        if any(re.search(rf"\b{re.escape(word)}", product.name, re.I) for word in self.exclude):
+            return False
+        if self.max_price is not None and (
+            product.sale_price is None or product.sale_price > self.max_price
+        ):
+            return False
+        return self.min_discount is None or (
+            product.discount_pct is not None and product.discount_pct >= self.min_discount
+        )
+
+
+def rank_favourites_first(products: list[Product], favourites: Iterable[str]) -> list[Product]:
+    """Move favourite brands to the top, keeping the existing order otherwise."""
+    keys = {_brand_key(brand) for brand in favourites}
+    return sorted(products, key=lambda product: _brand_key(product.brand) not in keys)
+
+
+def read_brand_list(path: Path) -> list[str]:
+    """Read one brand per line, ignoring blank lines and # comments."""
+    lines = (line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 def compute_discount(sale: float | None, original: float | None) -> float | None:
@@ -224,6 +288,7 @@ def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Pr
 
     sale_price = _safe_float(doc.get("price"))
     original_price = _safe_float(doc.get("rrp"))
+    price_basis: str | None = "rrp"
     if original_price is not None and original_price > 0:
         discount = _safe_float(doc.get("percent_saving"))
         if discount is None:
@@ -233,6 +298,7 @@ def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Pr
         original_price = _safe_float(doc.get("was_price"))
         if original_price is not None and original_price <= (sale_price or 0.0):
             original_price = None
+        price_basis = "was" if original_price is not None else None
         discount = compute_discount(sale_price, original_price)
 
     relative_url = str(doc.get("url") or "").strip()
@@ -248,7 +314,8 @@ def product_from_bloomreach_doc(doc: dict[str, Any], *, source_query: str) -> Pr
         product_id=product_id,
         source_query=source_query,
         stock=_safe_float(doc.get("stock")),
-        stock_status=_safe_str(doc.get("stock_status")),
+        sizes=_format_sizes(doc.get("sizes")),
+        price_basis=price_basis,
         department=_clean_taxonomy_label(doc.get("mh_dept_name")),
         product_class=_clean_taxonomy_label(doc.get("mh_class_name")),
         image_url=_safe_str(doc.get("thumb_image")),
@@ -317,7 +384,7 @@ def scrape_queries(
 def write_products(products: list[Product], output_path: Path) -> None:
     """Write products to a CSV or Excel file, depending on the file extension."""
     rows = [asdict(product) for product in products]
-    columns = [field.name for field in fields(Product)]
+    columns = [column.name for column in fields(Product)]
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if output_path.suffix.lower() == ".csv":
@@ -336,10 +403,6 @@ def write_products(products: list[Product], output_path: Path) -> None:
         ) from exc
 
     df = pd.DataFrame(rows, columns=columns)
-    if not df.empty:
-        df = df.sort_values(
-            by="discount_pct", ascending=False, na_position="last", ignore_index=True
-        )
     df.to_excel(output_path, index=False)
 
 
@@ -376,6 +439,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "to export only the highest-discounted product per brand."
         ),
     )
+    _add_filter_arguments(parser)
     parser.add_argument(
         "--rows-per-page",
         type=int,
@@ -409,6 +473,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _add_filter_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("filters")
+    group.add_argument(
+        "--section",
+        choices=sorted(SECTION_PATHS),
+        help="Keep one section. Without --query, this also picks suitable searches.",
+    )
+    group.add_argument(
+        "--brand", action="append", default=[], help="Keep only this brand. Can be repeated."
+    )
+    group.add_argument(
+        "--size",
+        action="append",
+        default=[],
+        help="Keep items in stock in this size, such as M, 9, W32 or 'UK 12'. Can be repeated.",
+    )
+    group.add_argument("--max-price", type=float, help="Keep items at or below this price.")
+    group.add_argument(
+        "--min-discount", type=float, help="Keep items with at least this percentage off."
+    )
+    group.add_argument(
+        "--exclude",
+        default="",
+        help="Comma-separated words. Drops items whose name has a word starting with any of them.",
+    )
+    group.add_argument(
+        "--favourites",
+        type=Path,
+        help="Text file with one brand per line. These brands are listed first.",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the scraper. Returns 1 if any query failed, otherwise 0."""
     args = parse_args(argv)
@@ -422,7 +518,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_pages < 0:
         raise SystemExit("--max-pages must be 0 or greater")
 
-    queries = args.queries or _queries_from_legacy_categories(args.categories) or DEFAULT_QUERIES
+    favourites: list[str] = []
+    if args.favourites:
+        try:
+            favourites = read_brand_list(args.favourites)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"Could not read --favourites file: {exc}") from exc
+
+    filters = DealFilters(
+        section=args.section,
+        brands=args.brand,
+        sizes=args.size,
+        exclude=[word.strip() for word in args.exclude.split(",") if word.strip()],
+        max_price=args.max_price,
+        min_discount=args.min_discount,
+    )
+    queries = (
+        args.queries
+        or _queries_from_legacy_categories(args.categories)
+        or SECTION_QUERIES.get(args.section)
+        or DEFAULT_QUERIES
+    )
     products, failed_queries = scrape_queries(
         queries,
         rows_per_page=args.rows_per_page,
@@ -434,14 +550,19 @@ def main(argv: list[str] | None = None) -> int:
         LOGGER.error("No products found and some queries failed; no file was written")
         return 1
 
-    export_products = select_products_for_export(products, args.export_mode)
+    matching = [product for product in products if filters.matches(product)]
+    if len(matching) != len(products):
+        LOGGER.info("%s of %s products match the filters", len(matching), len(products))
+    export_products = rank_favourites_first(
+        select_products_for_export(matching, args.export_mode), favourites
+    )
     output_path = Path(args.output)
     write_products(export_products, output_path)
     if args.export_mode == "best-by-brand":
         LOGGER.info(
             "Wrote %s best brand deals from %s unique products to %s",
             len(export_products),
-            len(products),
+            len(matching),
             output_path,
         )
     else:
@@ -476,6 +597,33 @@ def _queries_from_legacy_categories(categories: list[str] | None) -> list[str]:
 def _is_bad_request(exc: Exception) -> bool:
     response = getattr(exc, "response", None)
     return response is not None and response.status_code == 400
+
+
+def _url_section(url: str) -> str:
+    return url.removeprefix(TKMAXX_BASE_URL).split("/", 1)[0]
+
+
+def _brand_key(brand: str) -> str:
+    """Normalise a brand so that "NN 07" and "nn07" are the same."""
+    return re.sub(r"[\W_]", "", brand.casefold().replace("ø", "o"))
+
+
+def _format_sizes(values: Any) -> str | None:
+    """Turn in-stock sizes such as "g,0003,0040,waist,w32" into "W32"."""
+    if not isinstance(values, list):
+        return None
+    labels = [str(value).rsplit(",", 1)[-1].strip().upper() for value in values]
+    labels = [ONE_SIZE if label == "NOSIZE" else label for label in labels if label]
+    return ", ".join(labels) or None
+
+
+def _has_size(available: str | None, wanted: Iterable[str]) -> bool:
+    if not available:
+        return False
+    labels = set(available.split(", "))
+    # A waist size also matches its leg lengths: W32 matches "W32 R".
+    labels |= {label.split()[0] for label in labels if re.match(r"W\d", label)}
+    return ONE_SIZE in labels or any(size.strip().upper() in labels for size in wanted)
 
 
 def _clean_taxonomy_label(value: Any) -> str | None:
@@ -513,7 +661,7 @@ def _safe_str(value: Any) -> str | None:
 
 def _deal_rank(item: Product) -> tuple[float, float, float]:
     return (
-        item.discount_pct or -1.0,
+        -1.0 if item.discount_pct is None else item.discount_pct,
         item.original_price or 0.0,
         -(item.sale_price or 0.0),
     )

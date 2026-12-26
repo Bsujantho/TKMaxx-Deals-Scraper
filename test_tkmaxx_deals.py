@@ -6,15 +6,18 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import pandas as pd
 import requests
 
 from tkmaxx_deals import (
+    DealFilters,
     Product,
     compute_discount,
     create_session,
     find_best_deals_by_brand,
     main,
     product_from_bloomreach_doc,
+    rank_favourites_first,
     select_products_for_export,
     write_products,
 )
@@ -52,7 +55,7 @@ class PriceParsingTests(unittest.TestCase):
                 "percent_saving": 71,
                 "url": "/women/sunglasses/p/13028706",
                 "stock": 1421,
-                "stock_status": "inStock",
+                "sizes": ["g,0016,0010,nosize,nosize"],
                 "mh_dept_name": "Department: 013 SUNGLASSES & OPTICALS",
                 "mh_class_name": "Class: 80 GOLD LABEL",
                 "thumb_image": "https://example.com/product.jpg",
@@ -68,6 +71,8 @@ class PriceParsingTests(unittest.TestCase):
         self.assertEqual(product.discount_pct, 71)
         self.assertEqual(product.department, "013 SUNGLASSES & OPTICALS")
         self.assertEqual(product.product_class, "80 GOLD LABEL")
+        self.assertEqual(product.sizes, "ONE SIZE")
+        self.assertEqual(product.price_basis, "rrp")
         self.assertEqual(
             product.url,
             "https://www.tkmaxx.com/uk/en/women/sunglasses/p/13028706",
@@ -83,6 +88,7 @@ class PriceParsingTests(unittest.TestCase):
         assert product is not None
         self.assertEqual(product.original_price, 24.99)
         self.assertEqual(product.discount_pct, 43.98)
+        self.assertEqual(product.price_basis, "was")
 
     def test_rrp_is_preferred_over_was_price(self) -> None:
         product = product_from_bloomreach_doc(
@@ -104,6 +110,7 @@ class PriceParsingTests(unittest.TestCase):
 
                 assert product is not None
                 self.assertIsNone(product.original_price)
+                self.assertIsNone(product.price_basis)
                 self.assertIsNone(product.discount_pct)
 
 
@@ -162,6 +169,87 @@ class FailureHandlingTests(unittest.TestCase):
         self.assertEqual(retries.total, 3)
         self.assertIn(503, retries.status_forcelist)
         self.assertNotIn(400, retries.status_forcelist)
+
+
+class FilterTests(unittest.TestCase):
+    """Filters and favourite brands."""
+
+    @staticmethod
+    def product(**overrides: Any) -> Product:
+        """Build a product from an API document."""
+        doc = make_doc("1", url="/men/shoes/p/1", sizes=["g,0002,0008,universal,m"]) | overrides
+        product = product_from_bloomreach_doc(doc, source_query="q")
+        assert product is not None
+        return product
+
+    def check(self, filters: DealFilters, expected: bool, **overrides: Any) -> None:
+        """Assert whether a product passes the filters."""
+        with self.subTest(filters=filters, **overrides):
+            self.assertIs(filters.matches(self.product(**overrides)), expected)
+
+    def test_section(self) -> None:
+        self.check(DealFilters(section="men"), True)
+        self.check(DealFilters(section="men"), True, url="/mens-gold-label/x/p/1")
+        self.check(DealFilters(section="men"), False, url="/women/shoes/p/1")
+        self.check(DealFilters(section="women"), True, url="/made-for-all/x/p/1")
+
+    def test_brand_ignores_case_and_punctuation(self) -> None:
+        self.check(DealFilters(brands=["nn07"]), True, brand="NN 07")
+        self.check(DealFilters(brands=["Samsøe Samsøe"]), True, brand="Samsoe Samsoe")
+        self.check(DealFilters(brands=["Calvin Klein"]), False, brand="Calvin Klein Golf")
+
+    def test_size(self) -> None:
+        waist = ["g,0003,0040,waist,w32 r"]
+        self.check(DealFilters(sizes=["s", "m"]), True)
+        self.check(DealFilters(sizes=["l"]), False)
+        self.check(DealFilters(sizes=["w32"]), True, sizes=waist)
+        self.check(DealFilters(sizes=["w32 l"]), False, sizes=waist)
+        self.check(DealFilters(sizes=["9"]), False, sizes=["g,0007,0025,shoes,9.5"])
+        self.check(DealFilters(sizes=["5"]), False, sizes=["g,0011,0014,kids,5 yrs"])
+        self.check(DealFilters(sizes=["l"]), True, sizes=["g,0016,0010,nosize,nosize"])
+        self.check(DealFilters(sizes=["l"]), False, sizes=[])
+
+    def test_exclude_matches_word_starts(self) -> None:
+        self.check(DealFilters(exclude=["check"]), False, title="Blue Checkered Shirt")
+        self.check(DealFilters(exclude=["art"]), True, title="Smart Shirt")
+
+    def test_price_and_discount_limits(self) -> None:
+        self.check(DealFilters(max_price=5, min_discount=50), True)
+        self.check(DealFilters(max_price=4.99), False)
+        self.check(DealFilters(min_discount=50.1), False)
+        self.check(DealFilters(max_price=100), False, price=None)
+        self.check(DealFilters(min_discount=0), False, rrp=0)
+
+    def test_favourites_keep_discount_order(self) -> None:
+        products = [self.product(brand=brand) for brand in ("A", "Folk", "B", "NN 07")]
+
+        ranked = rank_favourites_first(products, ["nn07", "folk"])
+
+        self.assertEqual([item.brand for item in ranked], ["Folk", "NN 07", "A", "B"])
+
+    def test_command_line_filters_and_favourites(self) -> None:
+        docs = [
+            make_doc("1", url="/men/p/1", price=1.0),
+            make_doc("2", url="/men/p/2", brand="Folk"),
+            make_doc("3", url="/women/p/3"),
+        ]
+        page = {"response": {"numFound": 3, "docs": docs}}
+        for suffix in (".csv", ".xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as folder:
+                brands = Path(folder) / "brands.txt"
+                brands.write_text("# mine\n\nfolk\n", encoding="utf-8")
+                output = Path(folder) / f"out{suffix}"
+                with mock.patch("tkmaxx_deals.fetch_bloomreach_page", return_value=page):
+                    code = main(["--query", "q", "--section", "men", "--favourites", str(brands),
+                                 "--output", str(output)])
+                table = pd.read_csv(output) if suffix == ".csv" else pd.read_excel(output)
+
+                self.assertEqual(code, 0)
+                self.assertEqual(list(table["name"]), ["Item 2", "Item 1"])
+
+    def test_missing_favourites_file(self) -> None:
+        with self.assertRaises(SystemExit):
+            main(["--query", "q", "--favourites", "does-not-exist.txt"])
 
 
 class DealSelectionTests(unittest.TestCase):
